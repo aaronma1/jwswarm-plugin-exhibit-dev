@@ -1,5 +1,5 @@
 {
-  "version": "0.4.3",
+  "version": "0.4.4",
   "package_type": "plugin",
   "id": "exhibit",
   "name": "Exhibit",
@@ -9,8 +9,8 @@
     "zh": "展品"
   },
   "display_description": {
-    "en": "Lets WorkSwarm build exhibits for you: interactive HTML pages, suited for presentations, reports, demos, visualizations, etc, opened in a sandboxed browser tab. Exhibits keep their versions and can save what you enter, which WorkSwarm can read back. Version 0.4.3.",
-    "zh": "让 WorkSwarm 为你制作展品：可交互的 HTML 页面，适合演示文稿、报告、演示、可视化等，并在沙盒浏览器标签页中打开。展品会保留各个版本，并能保存你填写的内容，WorkSwarm 可以读回这些内容。版本 0.4.3。"
+    "en": "Lets WorkSwarm build exhibits for you: interactive HTML pages, suited for presentations, reports, demos, visualizations, etc, opened in a sandboxed browser tab. Exhibits keep their versions and can save what you enter, which WorkSwarm can read back. Version 0.4.4.",
+    "zh": "让 WorkSwarm 为你制作展品：可交互的 HTML 页面，适合演示文稿、报告、演示、可视化等，并在沙盒浏览器标签页中打开。展品会保留各个版本，并能保存你填写的内容，WorkSwarm 可以读回这些内容。版本 0.4.4。"
   },
   "category": "Engineering",
   "source": "local",

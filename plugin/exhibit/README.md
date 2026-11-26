@@ -1,6 +1,6 @@
 # Exhibit (exhibit)
 
-**Version 0.4.3 (prototype)** · Recommended model: deepseek-v4-pro
+**Version 0.4.4 (prototype)** · Recommended model: deepseek-v4-pro
 
 Lets WorkSwarm build exhibits for you: interactive pages like reports, explainers, dashboards, calculators, checklists and small games, opened in a sandboxed browser tab. Each one can be read as a scrolling page, as slides or as document pages. Exhibits keep their versions and can save what you enter, which WorkSwarm can read back.
 
@@ -37,6 +37,21 @@ Lets WorkSwarm build exhibits for you: interactive pages like reports, explainer
 - **Dependencies:** Python standard library only. The tool does nothing at import time.
 
 ## Updates
+
+### 0.4.4
+
+- **Faster and fewer retries:**
+  - Fixed issue where agents got stuck re-sending the same page or calls that were missing the page or the edits. Unchanged pages are refused, edits without an exhibit go to the chat's latest one, and identical failed calls are stopped after 3
+  - Fixed issue where a page the agent had just saved wasn't filled in when its show call came without it (seen with deepseek-v4-flash)
+  - Agents now fix pages with small edits instead of rewriting the whole file, and ask how to view the exhibit before planning it
+  - Page checks run about 30% faster (the hidden browser starts without its background services)
+  - Gallery thumbnails are now saved pictures instead of live pages: the gallery loads and scrolls much faster
+- **Charts & Visuals:**
+  - Charts and drawings made without the kits (maps, simulations, hand-drawn charts) now get Export and Reference buttons too
+  - Added candlestick (K-line) charts
+  - Charts accept any ECharts setting through options (reference lines, shaded bands, striped bars)
+- **Improvements / Bug Fixes:**
+  - Fixed issue where a paragraph above a chart was reported as a heading repeating the chart's title, sending agents round in circles
 
 ### 0.4.3
 

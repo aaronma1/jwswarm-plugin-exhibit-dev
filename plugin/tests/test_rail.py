@@ -30,7 +30,7 @@ def _decision(raw):
     """A rail decision as (kind, request, tool_result), whichever decision class openjiuwen returned."""
     return types.SimpleNamespace(
         kind=_KINDS[type(raw).__name__], request=getattr(raw, "request", None),
-        tool_result=getattr(raw, "tool_result", None),
+        tool_result=getattr(raw, "tool_result", None), new_args=getattr(raw, "new_args", None),
     )
 
 
@@ -154,6 +154,15 @@ class ExhibitAskRailTests(unittest.TestCase):
         call, decision = self.ask("call-d", action="show", exhibit_id="plain-aaa111",
                                   edits=[{"old": "x", "new": "y"}])
         self.assertEqual(decision.kind, "approve")
+        self.assertNotIn("html_file", json.loads(call.arguments))
+        # Not when the saved page is the exhibit's latest version unchanged (0.4.3): the agent meant edits that
+        # didn't arrive, and filling in the old page saved a copy of it, up to 4 times in a turn.
+        folder = Path(self.tmp.name, "exhibits", "plain-aaa111")
+        meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        meta["versions"] = [{"version": 1}]
+        (folder / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        (folder / "v1.html").write_text("<p>x</p>\n", encoding="utf-8")
+        call, _ = self.ask("call-e", action="show", exhibit_id="plain-aaa111")
         self.assertNotIn("html_file", json.loads(call.arguments))
         # With no saved page there's nothing to fill in.
         page.unlink()
@@ -494,6 +503,48 @@ class ExhibitAskRailTests(unittest.TestCase):
         self.turn("try again")  # a new turn starts the count over
         self.choose("Slides")
         self.assertEqual(self.resolve(**no_html).kind, "approve")
+
+    def test_loop_guard_counts_without_the_session_state(self):
+        # 0.4.3 testing (Toronto, tenant guide): in WorkSwarm the session state read before a call lagged the one
+        # written after the last, so a call that had failed 3 times went through 4 to 9 more times. The rail keeps
+        # its own count per chat as well.
+        self.turn("change my exhibit")
+        args = {"action": "show", "exhibit_id": "budget-abc123", "open": True}
+        failure = {"success": False, "error_code": "missing_html", "error": "Nothing was changed."}
+        stale = dict(self.session.state)  # what the lagging state still says before every call
+        for _ in range(3):
+            self.session.state = dict(stale)
+            self.assertEqual(self.resolve(**args).kind, "approve")
+            self.tool_finished(failure, **args)
+        self.session.state = dict(stale)
+        self.assertTrue(self.resolve(**args).tool_result.startswith("[STOP_RETRYING]"))
+        self.turn("try again")  # a new message starts the count over
+        self.assertEqual(self.resolve(**args).kind, "approve")
+
+    def test_filled_in_page_reaches_the_tool_and_retries_are_counted_as_sent(self):
+        # 2026-11-26, rail debug log (deepseek-v4-flash, now V4.1 Flash): the rail filled in the saved page, but
+        # changed the call in place, and WorkSwarm ran the tool with the call as sent, without the page: 5 failures
+        # in a row. And WorkSwarm adds call_goal to some calls, so the same call looked new each time and the loop
+        # guard never matched.
+        page = Path(self.tmp.name, "work", "toronto.html")
+        page.parent.mkdir()
+        page.write_text("<h1>Toronto</h1>", encoding="utf-8")
+        self.turn("make a presentation about Toronto. Use exhibits")
+        self.choose("Slides")
+        self.call("write_file", file_path=str(page), content="<h1>Toronto</h1>")
+        decision = self.resolve(action="show", title="Toronto", summary="Why live there", open=True, call_goal="Show it")
+        self.assertEqual(decision.kind, "approve")
+        self.assertEqual(json.loads(decision.new_args)["html_file"], str(page))  # handed back with the approval
+        # A call with nothing to fill in (an exhibit's id without its edits): stopped after 3 failures, with or
+        # without call_goal.
+        self.turn("change it")
+        bare = {"action": "show", "exhibit_id": "budget-abc123", "open": True}
+        failure = {"success": False, "error_code": "missing_html", "error": "Nothing was changed."}
+        for i in range(3):
+            sent = dict(bare, call_goal="Update it") if i % 2 else dict(bare)
+            self.assertEqual(self.resolve(**sent).kind, "approve")
+            self.tool_finished(failure, **bare)  # WorkSwarm passes the tool the call without call_goal
+        self.assertTrue(self.resolve(**dict(bare, call_goal="Update it")).tool_result.startswith("[STOP_RETRYING]"))
 
     def test_success_clears_the_count_and_other_results_are_ignored(self):
         self.turn("make an exhibit")

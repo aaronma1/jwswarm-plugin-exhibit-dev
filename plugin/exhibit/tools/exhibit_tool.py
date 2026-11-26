@@ -64,9 +64,12 @@ _BUILD = _build_id()
 _ACTIONS = ("show", "preset", "list", "gallery", "read", "open", "delete", "stop")
 
 # How every fix message asks for a change: small edits on the saved version, not the whole page written out
-# again (most changes are small; a rewrite costs a minute of output).
+# again (most changes are small; a rewrite costs a minute of output). Also when the page was sent as an html_file
+# (2026-11-26): agents fixed the file instead, rewriting it whole each time, and WorkSwarm makes them read a file
+# before overwriting it, so each fix put the whole page into the conversation twice.
 _EDITS_HINT = ("with edits: call show with this exhibit_id and edits: [{old, new}], each old copied exactly from the "
-               "page (send the whole page only if most of it changes)")
+               "page (send the whole page only if most of it changes; if you sent it as an html_file, don't edit or "
+               "rewrite that file, send the edits instead)")
 
 
 # The format question (0.4.1): the user picks how a new exhibit first opens. The agent always writes one
@@ -88,7 +91,7 @@ _FREEFORM_NEXT = (
     "one page, as slides or as document pages, so write it in sections under headings, one idea per section. "
     "For charts, call exhibit.chart(element, spec), picking the type from the reader's question (the table under "
     "Charts: line, bar, dot, histogram, boxplot, heatmap, calendar, waterfall, pie, treemap, sunburst, funnel, "
-    "sankey, radar, scatter), e.g. "
+    "sankey, radar, scatter, candlestick), e.g. "
     'exhibit.chart("#sales", {type: "line", x: ["Jan", "Feb"], series: {North: [42, 45]}}). '
     "Don't load Chart.js, ECharts or another chart library for these: exhibit.chart adds hover details, "
     "zooming and theme colors, and the user edits its data with the Edit data button in the exhibit's top bar. "
@@ -303,7 +306,7 @@ _LIB_FILES = {lib["file"]: name for name, lib in _LIBRARIES.items()}
 _LIB_LOADER_SCRIPT = "<script>" + r"""(() => {
   if (window.__exhibitLoad) return;
   const LIBS = __LIBS__;
-  const m = /^(https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/[^\/?#]+\/)(?:raw|preset)\//.exec(location.href);
+  const m = String(location.href).match(/^(https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/[^\/?#]+\/)(?:raw|preset)\//);
   const local = m ? m[1] + "lib/" : null;  // the plugin's server; null in an exported file
   const loading = {};
   const add = (src, check) => new Promise((resolve, reject) => {
@@ -491,6 +494,8 @@ main { flex:1; min-width:0; overflow-y:auto; }
 .thumb { height:180px; position:relative; overflow:hidden; background:var(--thumb); border-bottom:1px solid var(--line); }
 .thumb iframe { position:absolute; top:0; left:0; width:300%; height:300%; border:0; transform:scale(.3334);
   transform-origin:0 0; pointer-events:none; }
+.thumb picture, .thumb img { position:absolute; inset:0; display:block; width:100%; height:100%; }
+.thumb img { object-fit:cover; object-position:left top; border:0; }
 .card-body { padding:16px 20px 18px; }
 .card-title { font-size:17px; font-weight:700; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2;
   -webkit-box-orient:vertical; overflow:hidden; }
@@ -967,19 +972,9 @@ function toast(text) {
 async function copyText(text, done) {
   try {
     await navigator.clipboard.writeText(text);
-  } catch (err) {
-    const box = document.createElement("textarea");
-    box.value = text;
-    box.setAttribute("readonly", "");
-    box.style.cssText = "position:fixed;top:0;left:0;opacity:0";
-    document.body.append(box);
-    box.select();
-    const copied = document.execCommand("copy");
-    box.remove();
-    if (!copied) {
-      ask({ title: "Copy this", text, ok: "OK", cancel: false });
-      return;
-    }
+  } catch (err) {  // no clipboard access: show it to copy by hand
+    ask({ title: "Copy this", text, ok: "OK", cancel: false });
+    return;
   }
   toast(done);
 }
@@ -1201,7 +1196,7 @@ def _check_preset(meta: dict[str, Any] | None, html: str) -> str:
 
 # The chart kit's types (exhibit.chart's spec.type).
 _CHART_TYPES = ("line", "area", "bar", "pie", "donut", "scatter", "histogram", "boxplot", "dot", "heatmap",
-                "calendar", "waterfall", "funnel", "treemap", "sunburst", "sankey", "radar")
+                "calendar", "waterfall", "funnel", "treemap", "sunburst", "sankey", "radar", "candlestick")
 
 
 # The view an exhibit opens in ("page", "slides", "document"): the last one the user looked at it in,
@@ -1261,6 +1256,24 @@ def _save_version(
             kind = _check_preset(meta, html)
             if "view" not in meta:  # made before 0.4.1: open in its old format's view
                 meta["view"] = _view_for_kind(_exhibit_kind(meta))
+            # The same page again (0.4.3): agents meaning to change an exhibit re-sent its unchanged file, up to 4
+            # times in a turn, and each call saved a copy and reported success (2026-11-18: 12 copies in 5
+            # exhibits). Nothing is saved, and the agent is told its change didn't arrive.
+            latest = len(meta["versions"])
+            renamed = isinstance(title, str) and title.strip() and title.strip() != meta.get("title")
+            if latest and not renamed:
+                try:
+                    same = (_exhibit_dir(meta["id"]) / f"v{latest}.html").read_text(encoding="utf-8") \
+                        == _wrap_document(html, meta["title"])
+                except OSError:
+                    same = False
+                if same:
+                    raise _ToolFailure(
+                        "no_change",
+                        f"Nothing was saved: this page is exactly version {latest}, the latest, so the change you "
+                        "meant didn't reach it (an html_file you haven't changed since, or edits left out of the "
+                        "call). Send show with this exhibit_id and edits: [{old, new}] for the change, or the "
+                        "changed page. If the exhibit is already as it should be, there's nothing to send.")
             if isinstance(title, str) and title.strip():
                 meta["title"] = _unique_title(title, exclude_id=meta["id"])
         else:
@@ -1725,15 +1738,28 @@ class _Handler(BaseHTTPRequestHandler):
                 outline = query.get("outline", [""])[0]  # laid out in a view to read its slides or pages (_outline)
                 if outline in ("slides", "document"):
                     view, check, thumbnail = outline, False, False
+                snap = query.get("snap", [""])[0] == "1"  # drawn for a gallery picture (_gallery_picture)
+                if snap:
+                    thumbnail, check = True, False
                 if view in ("slides", "document") and not thumbnail and not check and _page_kind(page) == "":
                     page = _insert_in_head(page, _mold_scripts(view, view=True))
                 # A version's file is written once and never changes (an edit adds a new version with
                 # a new address), so the browser can keep it: pages and thumbnails only fetch and
                 # re-run an exhibit again after it's edited. The address also carries the build (?b=),
                 # so a plugin update that changes the injected scripts gets fresh copies.
-                self._send(200, _inject_bridge(page, thumbnail, check, parts[1], bool(outline in ("slides", "document"))),
+                self._send(200, _inject_bridge(page, thumbnail, check, parts[1], bool(outline in ("slides", "document")), snap),
                            "text/html; charset=utf-8", self._page_csp(),
-                           cache="no-store" if check or outline else "private, max-age=31536000, immutable")
+                           cache="no-store" if check or outline or snap else "private, max-age=31536000, immutable")
+            elif len(parts) == 3 and parts[0] == "thumb" and parts[2].isdigit():
+                dark = query.get("dark", [""])[0] == "1"
+                try:
+                    picture = _gallery_picture(parts[1], int(parts[2]), dark)
+                except _ToolFailure:
+                    picture = None
+                if picture is None:
+                    self._send(404, "Not found", "text/plain")  # the gallery shows a live preview instead
+                else:
+                    self._send(200, picture.read_bytes(), "image/png", cache="private, max-age=60")
             elif len(parts) == 3 and parts[0] == "api" and parts[2] == "export":
                 if self._cross_site():
                     self._json(403, {"error": "Cross-site request refused."})
@@ -1886,7 +1912,7 @@ class _Handler(BaseHTTPRequestHandler):
             )
         icons = {kind: _kind_icon(kind) for kind in _KIND_ICONS}
         config = json.dumps(
-            {"base": base, "current": current, "all": everything, "icons": icons, "pins": pins, "pinIcon": _PIN_ICON,
+            {"base": base, "current": current, "all": everything, "icons": icons, "pins": pins, "pinIcon": _PIN_ICON, "sandbox": _FRAME_SANDBOX,
              "menuIcons": {"ref": _AGENT_ICON, "rename": _PENCIL_ICON, "delete": _TRASH_ICON}},
             ensure_ascii=False
         ).replace("</", "<\\/")
@@ -2207,7 +2233,7 @@ const exportMold = async (mold, what) => {{
     const r = await fetch(config.base + "api/" + config.current + "/export?v={chosen}&format=pdf&mold=" + mold);
     if (!r.ok) throw new Error("PDF export failed");
     const header = r.headers.get("Content-Disposition") || "";
-    const named = /filename\\*=UTF-8''([^;]+)/.exec(header);
+    const named = String(header).match(/filename\\*=UTF-8''([^;]+)/);
     const link = document.createElement("a");
     link.href = URL.createObjectURL(await r.blob());
     link.download = named ? decodeURIComponent(named[1]) : "exhibit.pdf";
@@ -2237,7 +2263,7 @@ document.getElementById("export").addEventListener("click", (e) => {{
       const r = await fetch(config.base + "api/" + config.current + "/export?v={chosen}&format=pdf");
       if (!r.ok) throw new Error("PDF export failed");
       const header = r.headers.get("Content-Disposition") || "";
-      const named = /filename\\*=UTF-8''([^;]+)/.exec(header);
+      const named = String(header).match(/filename\\*=UTF-8''([^;]+)/);
       const link = document.createElement("a");
       link.href = URL.createObjectURL(await r.blob());
       link.download = named ? decodeURIComponent(named[1]) : "exhibit.pdf";
@@ -2360,9 +2386,14 @@ Starting one from this page isn’t available yet.</p></aside>
             search_text = html_lib.escape(f"{meta['title']} {meta.get('summary') or ''}".casefold())
             updated = f'Updated {html_lib.escape(_stamp(meta.get("updated", "")))}'
             created = f'Created {html_lib.escape(_stamp(meta.get("created", "")))}'
+            # A picture of the latest version (light or dark, as the system is), made once and kept; the live
+            # page (data-live) only if there's no picture (no browser to make one). See _gallery_picture.
+            latest, build = len(meta["versions"]), _page_version()
+            picture = f"{base}thumb/{exhibit_id}/{latest}?b={build}"
             frame = (
-                f'<iframe loading="lazy" tabindex="-1" aria-hidden="true" title="" sandbox="{_FRAME_SANDBOX}"'
-                f' data-id="{exhibit_id}" src="{base}raw/{exhibit_id}/{len(meta["versions"])}?thumb=1&b={_page_version()}"></iframe>'
+                f'<picture><source media="(prefers-color-scheme: dark)" srcset="{picture}&amp;dark=1">'
+                f'<img loading="lazy" decoding="async" alt="" data-id="{exhibit_id}" src="{picture}"'
+                f' data-live="{base}raw/{exhibit_id}/{latest}?thumb=1&amp;b={build}"></picture>'
             )
             href = f"{base}e/{exhibit_id}"
             icon = _kind_icon(_display_kind(meta))
@@ -2499,7 +2530,19 @@ function applyPins() {
 window.afterPins = applyPins;  // pinning (the column's handler, which also handles these cards' pins) reorders the cards
 new ResizeObserver(layout).observe(document.querySelector("main"));
 layout();
-// Thumbnails are live, read-only previews: they can load saved data, but nothing they write is kept.
+// Thumbnails are pictures. One that can't be made (no browser) becomes a live, read-only preview of the page.
+document.addEventListener("error", (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.dataset.live || !img.closest(".thumb")) return;
+  const frame = document.createElement("iframe");
+  frame.loading = "lazy"; frame.tabIndex = -1; frame.title = "";
+  frame.setAttribute("aria-hidden", "true");
+  frame.setAttribute("sandbox", config.sandbox);
+  frame.dataset.id = img.dataset.id;
+  frame.src = img.dataset.live;
+  img.closest("picture").replaceWith(frame);
+}, true);
+// Live previews are read-only: they can load saved data, but nothing they write is kept.
 window.addEventListener("message", async (event) => {
   const frame = [...document.querySelectorAll(".thumb iframe")].find((f) => f.contentWindow === event.source);
   const m = event.data;
@@ -2666,7 +2709,7 @@ _CHART_KIT_SCRIPT = _LIB_LOADER_SCRIPT + "<script>" + r"""(() => {
   // saved edits work the same: grid (labels x series), slices (label: value, with shares), pairs
   // (label: value, no shares) and values (a series' raw numbers, one per row).
   const TYPES = ["line", "area", "bar", "pie", "donut", "scatter", "histogram", "boxplot", "dot", "heatmap",
-    "calendar", "waterfall", "funnel", "treemap", "sunburst", "sankey", "radar"];
+    "calendar", "waterfall", "funnel", "treemap", "sunburst", "sankey", "radar", "candlestick"];
   const SHAPE = { pie: "slices", donut: "slices", funnel: "slices", treemap: "slices", sunburst: "slices",
     sankey: "pairs", calendar: "pairs", scatter: "points", histogram: "values", boxplot: "values" };
   const shapeOf = (type) => SHAPE[type] || "grid";
@@ -2734,6 +2777,45 @@ _CHART_KIT_SCRIPT = _LIB_LOADER_SCRIPT + "<script>" + r"""(() => {
     const value = (extra) => ({ type: "value", splitLine: { lineStyle: { color: t.line, type: "dashed" } }, axisLabel: { color: t.muted, formatter: (v) => number(v, spec, true) }, nameTextStyle: { color: t.muted }, ...extra });
     const category = (data, extra) => ({ type: "category", data, axisLine, axisTick: { show: false }, axisLabel: { color: t.muted }, nameTextStyle: { color: t.muted }, ...extra });
     const fmt = (v) => esc(number(v, spec));
+    // Candlestick (0.4.3): a price's open, close, low and high per period, as four series, so Edit data is the
+    // usual table (a row per period, a column each). Any other series (a moving average) is a line over it.
+    // Up green and down red by default; colors: {up, down} swaps them (red for up in China, Japan, Korea).
+    if (type === "candlestick") {
+      const all = seriesOf(spec);
+      const pick = (re) => all.find((s) => re.test(String(s.name).trim()));
+      const o = pick(/^(open|o|开盘价?)$/i), c = pick(/^(close|c|收盘价?)$/i), l = pick(/^(low|l|最低价?)$/i), h = pick(/^(high|h|最高价?)$/i);
+      if (!o || !c || !l || !h) throw new Error('A candlestick chart needs four series named Open, Close, Low and High, e.g. {x: ["Mon", "Tue"], series: {Open: [10, 11], Close: [11, 10.5], Low: [9.8, 10.2], High: [11.2, 11.4]}}');
+      const lines = all.filter((s) => ![o, c, l, h].includes(s));
+      const x = spec.x || o.data.map((_, i) => i + 1);
+      const bars = x.map((_, i) => [o.data[i], c.data[i], l.data[i], h.data[i]].map((v) => (v === null || v === undefined || v === "" ? null : Number(v))));
+      const colors = spec.colors && !Array.isArray(spec.colors) ? spec.colors : {};
+      const up = colors.up || "#16a34a", down = colors.down || "#dc2626";
+      const zoom = spec.zoom === undefined ? x.length > 40 : !!spec.zoom;
+      const name = spec.name || spec.title || "Price";
+      // The lines take the theme's colours, minus any that could pass for up or down.
+      const rest = t.palette.filter((p) => !near(p, up) && !near(p, down) && !near(p, "#ef4444") && !near(p, "#22c55e"));
+      const tint = (k) => (rest.length ? rest[k % rest.length] : t.fg);
+      return {
+        ...base, color: lines.map((_, k) => tint(k)),
+        legend: { ...legend(lines.length > 0), data: lines.map((s) => s.name) },
+        tooltip: { ...tip, trigger: "axis", axisPointer: { type: "cross", lineStyle: { color: t.muted } }, formatter: (ps) => {
+          const i = ps[0] ? ps[0].dataIndex : 0, b = bars[i] || [];
+          return "<b>" + esc(x[i]) + "</b><br>" + ["Open", "Close", "Low", "High"].map((k, j) => k + ": <b>" + fmt(b[j]) + "</b>").join("<br>")
+            + lines.map((s) => "<br>" + esc(s.name) + ": <b>" + fmt(s.data[i]) + "</b>").join("");
+        } },
+        grid: { left: 4, right: 18, top: top + (lines.length ? 28 : 8), bottom: zoom ? 44 : 4, containLabel: true },
+        xAxis: category(x, { boundaryGap: true, name: spec.xLabel, axisLabel: { color: t.muted, hideOverlap: true } }),
+        yAxis: value({ scale: true, name: spec.yLabel }),
+        dataZoom: zoom ? [{ type: "inside" }, { type: "slider", height: 18, bottom: 8, borderColor: t.line, textStyle: { color: t.muted }, brushSelect: false }] : [],
+        series: [
+          { type: "candlestick", name, data: bars, barMaxWidth: 18,
+            itemStyle: { color: up, color0: down, borderColor: up, borderColor0: down } },
+          ...lines.map((s, k) => ({ type: "line", name: s.name, data: s.data, smooth: spec.smooth !== false, showSymbol: false,
+            color: tint(k), lineStyle: { width: 1.8, color: tint(k) },
+            emphasis: { focus: "series" } })),
+        ],
+      };
+    }
     if (type === "histogram" || type === "boxplot") {
       const series = seriesOf(spec).map((s) => ({ name: s.name, data: nums(s.data) })).filter((s) => s.data.length);
       if (!series.length) throw new Error("A " + type + ' chart needs each series\' raw values, e.g. series: {"Response time": [1.2, 3.4, 2.2, ...]}; the kit works out the ' + (type === "histogram" ? "bins" : "quartiles"));
@@ -3031,7 +3113,7 @@ _CHART_KIT_SCRIPT = _LIB_LOADER_SCRIPT + "<script>" + r"""(() => {
     return option;
   };
   // Charts with a value axis: the render check asks for its name (with units) when there is none.
-  const VALUE_AXIS = ["line", "area", "bar", "scatter", "boxplot", "dot", "waterfall"];
+  const VALUE_AXIS = ["line", "area", "bar", "scatter", "boxplot", "dot", "waterfall", "candlestick"];
   const build = (spec, t, el) => placeNames(direction(buildOption(spec, t, el), spec));
   const buildOption = (spec, t, el) => {
     const type = spec.type || "line";
@@ -3127,6 +3209,16 @@ _CHART_KIT_SCRIPT = _LIB_LOADER_SCRIPT + "<script>" + r"""(() => {
     const top = px(legend.top), bottom = px(legend.bottom);
     if (top !== null) grid.top = Math.max(px(grid.top) || 0, top + 28 + (option.yAxis && option.yAxis.name && option.yAxis.nameLocation === "end" ? 18 : 0));
     else if (bottom !== null) grid.bottom = Math.max(px(grid.bottom) || 0, bottom + 30);
+    return option;
+  };
+  // Reference lines and shaded bands a page adds through options (0.4.3) take the page's colours, light and
+  // dark, unless it gives its own: ECharts draws their labels dark with a white outline, a smudge on a dark page.
+  const marks = (option, t) => {
+    [].concat(option.series || []).forEach((s) => {
+      if (!s || typeof s !== "object") return;
+      if (s.markLine) s.markLine = merge({ label: { color: t.fg, textBorderWidth: 0 }, lineStyle: { color: t.muted } }, s.markLine);
+      if (s.markArea) s.markArea = merge({ label: { color: t.muted, textBorderWidth: 0 }, itemStyle: { color: mix(t.bg, t.fg, 0.07) } }, s.markArea);
+    });
     return option;
   };
   // The escape hatch: spec.options merged over the kit's settings. A list of settings objects (series,
@@ -3323,9 +3415,9 @@ _CHART_KIT_SCRIPT = _LIB_LOADER_SCRIPT + "<script>" + r"""(() => {
       const filled = (o) => [].concat(o.series || []).some((s) => s && (s.data || s.links || s.type === "custom"));
       if (spec.options && filled(option) && !filled(merged))
         console.error("exhibit.chart: its options replaced the chart's data, so it draws nothing (" + (spec.title || el.id || "a chart") + "). Leave series data to the kit.");
-      inst.setOption(settle(merged));
+      inst.setOption(settle(marks(merged, theme(el))));
       const entry = { el, spec, inst, index };
-      entry.draw = () => inst.setOption(settle(merge(build(entry.spec, theme(el), el), entry.spec.options || {})), true);
+      entry.draw = () => inst.setOption(settle(marks(merge(build(entry.spec, theme(el), el), entry.spec.options || {}), theme(el))), true);
       charts.add(entry);
       // Pie labels show only on charts at least 420 px wide, so a resize across that width redraws.
       entry.wide = el.clientWidth >= 420;
@@ -4431,16 +4523,22 @@ def _export_name(title: str) -> str:
     return name + ".html"
 
 
-_ITEM_ID_RE = re.compile(r"^(chart|diagram):[^\x00-\x1f<>]{1,120}$")
+_ITEM_ID_RE = re.compile(r"^(chart|diagram|drawing):[^\x00-\x1f<>]{1,120}$")
 
 
 _TEXT_ITEM_RE = re.compile(r"""<pre[\s>]|class\s*=\s*["'][^"']*\bex-(?:callout|panel)\b""", re.I)
+# The page's own drawings (0.4.3): SVG or canvas in the page, made by its scripts, or by a library it loads
+# (three.js, d3 and the like make their own canvas or SVG).
+_DRAWING_RE = re.compile(r"""<svg\b|<canvas\b|createElement(?:NS)?\(\s*(?:[^,)]*,\s*)?["'](?:canvas|svg)["']|"""
+                         r"""<script\b[^>]*\b(?:src\s*=|type\s*=\s*["']?module)""", re.I)
 
 
 def _has_items(page: str) -> bool:
     """Freeform pages with kit charts or diagrams get the viewer's item rail (0.4.1), and so do pages with
-    callouts, panels or code blocks, which get a Copy button."""
-    return _page_kind(page) == "" and (_uses_chart_kit(page) or _uses_diagram_kit(page) or bool(_TEXT_ITEM_RE.search(page)))
+    callouts, panels or code blocks, which get a Copy button, and pages with their own SVG or canvas
+    drawings, which get Export and Reference (0.4.3)."""
+    return _page_kind(page) == "" and (_uses_chart_kit(page) or _uses_diagram_kit(page)
+                                       or bool(_TEXT_ITEM_RE.search(page)) or bool(_DRAWING_RE.search(page)))
 
 
 def _export_html(exhibit_id: str, version: int | None, item: str | None = None,
@@ -4876,6 +4974,18 @@ def _browser_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() != "__COMPAT_LAYER"}
 
 
+# Edge's background services off for the headless runs (2026-11-25). With them on, Edge sometimes took ~15 s to shut
+# down after the page was done (its output's last bytes held until it quit), so about 1 show in 30 took ~20 s
+# instead of ~5; and every run took longer to start and stop. 120 runs each, alternating (2026-11-25): 5.0 s
+# average and 19.9 s at worst as before, 3.7 s and 4.3 s with these.
+_QUIET_BROWSER = (
+    "--disable-background-networking", "--disable-component-update", "--disable-component-extensions-with-background-pages",
+    "--disable-default-apps", "--disable-sync", "--no-pings", "--disable-breakpad", "--disable-crash-reporter",
+    "--metrics-recording-only", "--no-service-autorun",
+    "--disable-features=msEdgeProtocolLaunch,Translate,OptimizationHints,MediaRouter",
+)
+
+
 def _pdf_browser() -> str | None:
     """Path of a browser that can print headless: EXHIBIT_PDF_BROWSER, Edge, then Chrome."""
     local = os.environ.get("LOCALAPPDATA", "")
@@ -4922,7 +5032,7 @@ def _export_pdf(exhibit_id: str, version: int | None, item: str | None = None,
         source.write_text(page, encoding="utf-8")
         command = [
             browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-            "--disable-extensions", "--hide-scrollbars", "--no-pdf-header-footer",
+            "--disable-extensions", "--hide-scrollbars", "--no-pdf-header-footer", *_QUIET_BROWSER,
             # let scripts finish (charts, fitting text; a mold waits for diagrams, then lays out) before printing
             f"--virtual-time-budget={10000 if mold else 5000}",
             # A mold reads the page's layout before it moves blocks: lay it out at a desktop width, as in
@@ -5062,6 +5172,10 @@ _CHECK_SCRIPT = "<script>" + r"""(() => {
       if (!c.title) return;
       let node = el, prev = null;
       for (let k = 0; k < 3 && node && !prev; k++) { prev = node.previousElementSibling; node = node.parentElement; }
+      // Only a heading counts (2026-11-26): a paragraph just above the chart that shared two of its title's words
+      // ("2024", "month") was reported as a heading repeating it, four times in a row, until the agent deleted
+      // the chart's title.
+      if (prev && !/^H[1-6]$/.test(prev.tagName) && prev.getAttribute("role") !== "heading") prev = null;
       const text = prev ? clip(prev.innerText, 120) : "";
       if (text && text.length < 160 && same(text, c.title)) titles.push(clip(c.title, 50));
     });
@@ -5187,7 +5301,8 @@ _OUTLINE_SCRIPT = r"""<script>(() => {
       out.push({ el: t, label: "table: " + (cap ? short(cap.textContent, 50) : (head.join(", ") || "") ) + " (" + t.querySelectorAll("tr").length + " rows)" });
     });
     document.querySelectorAll("img, figure").forEach((el) => {
-      if (el.closest(SKIP) || inItem(el) || (el.tagName === "IMG" && el.closest("figure"))) return;
+      // A figure holding a chart, diagram or drawing is already listed by that item's name.
+      if (el.closest(SKIP) || inItem(el) || (el.tagName === "IMG" && el.closest("figure")) || out.some((o) => el.contains(o.el))) return;
       const cap = el.tagName === "FIGURE" ? el.querySelector("figcaption") : null;
       const img = el.tagName === "IMG" ? el : el.querySelector("img, svg, canvas");
       if (!img) return;
@@ -5298,7 +5413,7 @@ def _headless_dom(url: str, budget_ms: int, timeout: int) -> str | None:
     with tempfile.TemporaryDirectory(prefix="exhibit-check-", ignore_cleanup_errors=True) as work:
         command = [
             browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-            "--disable-extensions", "--hide-scrollbars", "--window-size=1280,900",
+            "--disable-extensions", "--hide-scrollbars", "--window-size=1280,900", *_QUIET_BROWSER,
             f"--virtual-time-budget={budget_ms}",
             f"--user-data-dir={Path(work) / 'profile'}", "--dump-dom", url,
         ]
@@ -5355,6 +5470,75 @@ def _outline(exhibit_id: str, version: int, kind: str, kept_any: bool = False) -
     except OSError:
         pass
     return outline or None
+
+
+# Gallery pictures (0.4.3): the gallery showed every exhibit as a live page in two frames (its card and its list
+# row), each running its scripts, charts and diagrams: with 133 exhibits, up to 266 pages loaded at once, and
+# animated ones kept moving. Now each version is pictured once in a headless browser, light and dark, at the
+# size the card frame laid it out at, when the gallery first shows it, and kept next to the version. It's made again when the exhibit's
+# saved data changes (the page may show it) or the plugin build does (it draws pages differently).
+_PICTURE_SIZE = (1080, 648)  # the card's frame: 3 times a 360 x 216 card, as the live frames were
+_PICTURE_TIMEOUT = 40
+_picture_slots = threading.Semaphore(2)  # pictures made at once (one browser each)
+
+
+def _picture_path(exhibit_id: str, version: int, dark: bool) -> Path:
+    key = hashlib.sha1(_page_version().encode()).hexdigest()[:8]
+    return _exhibit_dir(exhibit_id) / f"picture-v{version}-{'dark' if dark else 'light'}-{key}.png"
+
+
+def _picture_fresh(path: Path) -> bool:
+    try:
+        made = path.stat().st_mtime
+    except OSError:
+        return False
+    try:
+        return (path.parent / "data.json").stat().st_mtime <= made
+    except OSError:
+        return True  # no saved data
+
+
+def _gallery_picture(exhibit_id: str, version: int, dark: bool = False) -> Path | None:
+    """The gallery's picture of a version (light or dark), made now if there's none up to date. None when it
+    can't be made (no browser, or the browser failed): the gallery then shows the live page."""
+    meta = _load_meta(exhibit_id)
+    exhibit_id = meta["id"]
+    if not 1 <= version <= len(meta.get("versions") or []):
+        return None
+    path = _picture_path(exhibit_id, version, dark)
+    if _picture_fresh(path):
+        return path
+    browser = _pdf_browser()
+    if browser is None:
+        return None
+    with _picture_slots:
+        if _picture_fresh(path):  # made while this waited
+            return path
+        url = f"{_ensure_server()}raw/{exhibit_id}/{version}?snap=1&b={_page_version()}"
+        with tempfile.TemporaryDirectory(prefix="exhibit-picture-", ignore_cleanup_errors=True) as work:
+            shot = Path(work) / "picture.png"
+            command = [browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+                       "--disable-extensions", "--hide-scrollbars", *_QUIET_BROWSER, f"--window-size={_PICTURE_SIZE[0]},{_PICTURE_SIZE[1]}",
+                       "--virtual-time-budget=5000", f"--user-data-dir={Path(work) / 'profile'}",
+                       f"--screenshot={shot}", *(["--force-dark-mode"] if dark else []), url]
+            try:
+                subprocess.run(command, capture_output=True, timeout=_PICTURE_TIMEOUT, env=_browser_env(),
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                data = shot.read_bytes()
+            except (subprocess.TimeoutExpired, OSError):
+                return None
+        if not data.startswith(b"\x89PNG"):
+            return None
+        for old in path.parent.glob(f"picture-v{version}-{'dark' if dark else 'light'}-*.png"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        try:
+            _atomic_write_bytes(path, data)
+        except OSError:
+            return None
+        return path
 
 
 def _render_check_enabled() -> bool:
@@ -5948,7 +6132,8 @@ _ITEM_RAIL_SCRIPT = r"""
 const railAnchor = document.createElement("div");
 railAnchor.style.cssText = "position:fixed;pointer-events:none;width:1px;height:1px;left:0;top:0";
 document.body.appendChild(railAnchor);
-const railName = (it) => (it.kind === "chart" ? "chart" : "diagram") + " “" + it.name + "”";
+const railKind = (it) => (["chart", "diagram", "drawing"].includes(it.kind) ? it.kind : "diagram");
+const railName = (it) => railKind(it) + " “" + it.name + "”";
 // PDF and HTML of one item: made on the server (the page with everything else hidden), then downloaded.
 const exportItem = async (it, format, what) => {
   toast("Making the " + what + "…");
@@ -5958,7 +6143,7 @@ const exportItem = async (it, format, what) => {
     const r = await fetch(url);
     if (!r.ok) { let j = {}; try { j = await r.json(); } catch (e) {} throw new Error(j.error || what + " export failed"); }
     const header = r.headers.get("Content-Disposition") || "";
-    const named = /filename\*=UTF-8''([^;]+)/.exec(header);
+    const named = String(header).match(/filename\*=UTF-8''([^;]+)/);
     const link = document.createElement("a");
     link.href = URL.createObjectURL(await r.blob());
     link.download = named ? decodeURIComponent(named[1]) : "exhibit." + format;
@@ -5980,7 +6165,7 @@ window.addEventListener("message", (event) => {
   else if (m.action === "edit") { toggleChartData(it.key); tellRail(); }
   else if (m.action === "ref") copyText(
     referenceFor(config.current, savedTitle, m.where && typeof m.where === "object" ? m.where : null)
-      + " " + (it.kind === "chart" ? "chart" : "diagram") + " \"" + it.name + "\"",
+      + " " + railKind(it) + " \"" + it.name + "\"",
     "Reference to the " + railName(it) + " copied. Paste it into a WorkSwarm chat.");
   else if (m.action === "export") {
     const f = frame.getBoundingClientRect(), r = m.rect || {};
@@ -6739,11 +6924,27 @@ _ITEMS_SCRIPT = """<script>(() => {
       list.push({ el: wrap, kind: "diagram", id: "diagram:" + (pre.id || i + 1),
         title: pre.dataset.name || pre.getAttribute("title") || "", fallback: human(pre.id) });
     });
+    // Drawings (0.4.3): the page's own SVG and canvas (a map, a simulation, a chart drawn by hand) get
+    // Export and Reference too, so every visual has its tools, whichever way it was made. Numbered among
+    // all the page's own SVG and canvas, drawn or not yet, so a drawing keeps its id while others appear
+    // (a hidden tab, a game's end screen) and in an export of it alone. Icons and small marks don't count.
+    const kitParts = list.map((it) => it.el);
+    let own = 0;
+    document.querySelectorAll("svg, canvas").forEach((el) => {
+      if (el.tagName.toLowerCase() === "svg" && el.parentElement && el.parentElement.closest("svg")) return;
+      if (el.closest("[data-exhibit-kit], [data-exhibit-rail], .exhibit-diagram-wrap, button, a")) return;
+      if (kitParts.some((k) => k.contains(el))) return;
+      const n = ++own;
+      const r = el.getBoundingClientRect();
+      if (r.width < 160 || r.height < 100) return;
+      list.push({ el, kind: "drawing", id: "drawing:" + (el.id || n),
+        title: el.getAttribute("aria-label") || el.getAttribute("data-name") || "", fallback: human(el.id) });
+    });
     list.sort((a, b) => (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
-    let charts = 0, diagrams = 0;
+    const counts = {}, word = { chart: "Chart ", diagram: "Diagram ", drawing: "Drawing " };
     for (const it of list) {
-      const n = it.kind === "chart" ? ++charts : ++diagrams;
-      it.name = it.title || heading(it.el) || it.fallback || (it.kind === "chart" ? "Chart " : "Diagram ") + n;
+      const n = counts[it.kind] = (counts[it.kind] || 0) + 1;
+      it.name = it.title || heading(it.el) || it.fallback || word[it.kind] + n;
     }
     return list;
   };
@@ -6874,7 +7075,7 @@ _ITEMS_SCRIPT = """<script>(() => {
       const c = el && getComputedStyle(el).backgroundColor;
       if (c && c !== "transparent" && !/rgba\\([^)]*,\\s*0\\)$/.test(c)) { bg = c; break; }
     }
-    const rgb = /^rgba?\\(\\s*(\\d+)[,\\s]+(\\d+)[,\\s]+(\\d+)/.exec(bg || "rgb(255,255,255)");
+    const rgb = String(bg || "rgb(255,255,255)").match(/^rgba?\\(\\s*(\\d+)[,\\s]+(\\d+)[,\\s]+(\\d+)/);
     const dark = (0.2126 * rgb[1] + 0.7152 * rgb[2] + 0.0722 * rgb[3]) / 255 < 0.55;
     const doc = document.querySelector(".exhibit-mold-sheet") ? getComputedStyle(document.documentElement).getPropertyValue("--exhibit-sheet-bg").trim() : "";
     layer.style.cssText = "--bg:" + (doc || bg || "#fff") + ";" + (dark
@@ -6919,7 +7120,7 @@ _ITEMS_SCRIPT = """<script>(() => {
       const info = window.__exhibitChartInfo && it.kind === "chart" ? window.__exhibitChartInfo.get(it.el) : null;
       c.edit.hidden = !(info && info.editable);
       c.edit.setAttribute("aria-pressed", String(!!editing && editing === it.key));
-      const kind = it.kind === "chart" ? "chart" : "diagram";
+      const kind = it.kind;
       c.exp.title = "Export the " + kind + " “" + it.name + "”";
       c.edit.title = "Edit the data of the " + kind + " “" + it.name + "”";
       c.ref.title = "Copy a reference to the " + kind + " “" + it.name + "”";
@@ -7489,10 +7690,11 @@ _PLACE_SCRIPT = """<script>(() => {
 
 
 def _inject_bridge(page: str, thumbnail: bool = False, check: bool = False, exhibit_id: str | None = None,
-                  outline: bool = False) -> str:
+                  outline: bool = False, snapshot: bool = False) -> str:
     # The render check opens the page with no viewer around it: saving then works on a copy of the
-    # saved data, as in an exported file, so only the page's own faults get reported.
-    bridge = _standalone_bridge(exhibit_id) if (check or outline) and exhibit_id else _BRIDGE_SCRIPT
+    # saved data, as in an exported file, so only the page's own faults get reported. So do the gallery's
+    # pictures, which show the saved data.
+    bridge = _standalone_bridge(exhibit_id) if (check or outline or snapshot) and exhibit_id else _BRIDGE_SCRIPT
     scripts = _SCROLLBAR_STYLE + (_CHECK_SCRIPT if check else "") + bridge + (_CALM_SCRIPT if thumbnail else _QUOTE_SCRIPT + _SNAPSHOT_SCRIPT + _PLACE_SCRIPT)
     if outline:  # the item rail's names for charts and diagrams (it adds no rail outside the viewer)
         scripts += _ITEMS_SCRIPT + _OUTLINE_SCRIPT
@@ -7593,10 +7795,15 @@ def _run(inputs: dict[str, Any], session_id: str | None = None) -> dict[str, Any
 
     if action == "show":
         edits = inputs.get("edits")
-        if edits not in (None, [], ""):
-            if not inputs.get("exhibit_id"):
+        if edits not in (None, [], "") and not inputs.get("exhibit_id"):
+            # Edits with no exhibit_id are for the exhibit this chat last made or changed (0.4.3: told to add the
+            # id, deepseek-v4-flash re-sent the id without its edits 12 times, Toronto, 2026-11-18).
+            ours = [m for m in _list_exhibits() if session_id and session_id in _sessions(m)]
+            if not ours:
                 raise _ToolFailure("invalid_input", "edits change an existing exhibit: add its exhibit_id. For a new "
                                    "exhibit, send the whole page in html or html_file.")
+            inputs = {**inputs, "exhibit_id": max(ours, key=lambda m: m.get("updated") or "")["id"]}
+        if edits not in (None, [], ""):
             if (isinstance(inputs.get("html"), str) and inputs["html"].strip()) or inputs.get("html_file"):
                 raise _ToolFailure("invalid_input", "Send either edits (small changes to the latest version) or the "
                                    "whole page (html or html_file), not both.")
@@ -7607,6 +7814,13 @@ def _run(inputs: dict[str, Any], session_id: str | None = None) -> dict[str, Any
         if not (isinstance(page, str) and page.strip()):
             # Say exactly what the call had: models that drop html_file keep insisting they sent it.
             sent = ", ".join(k for k, v in inputs.items() if v not in (None, "", [], {})) or "nothing"
+            if inputs.get("exhibit_id"):  # a change to an exhibit whose edits didn't come with it
+                raise _ToolFailure(
+                    "missing_html",
+                    f"Nothing was changed: your call had only {sent}, so the change itself is missing. Put the edits "
+                    f"in this same call, next to the exhibit_id: {{\"action\": \"show\", \"exhibit_id\": "
+                    f"\"{inputs['exhibit_id']}\", \"edits\": [{{\"old\": \"text copied from the page\", \"new\": "
+                    "\"its replacement\"}]}, or send the changed page in html or html_file.")
             raise _ToolFailure(
                 "missing_html",
                 f"No page was sent. Your call had only: {sent}. It also needs the page: html (the whole HTML "
@@ -7789,12 +8003,12 @@ class ExhibitTool(Tool):
                 description=(
                     "Creates or updates an exhibit: a self-contained HTML page you write, opened for the user in a "
                     "sandboxed browser tab, with versions and saved data. Use it when the result must be visual and "
-                    "exact, or something the user will interact with or keep refining: charts and dashboards, reports "
-                    "and other documents, slide decks, calculators, trackers, quizzes, UI mockups. Skip it for short "
+                    "exact, or something the user will interact with or keep refining: charts and dashboards, reports, "
+                    "documents, slide decks, calculators, trackers, quizzes, UI mockups. Skip it for short "
                     "answers, or when the user wants a file in their project or in a specific format.\n\n"
                     'Before your first call, load the instructions: skill_tool with skill_name "exhibit". To make a '
-                    "new exhibit, call preset (no name needed). The user picks how it opens (document pages, slides "
-                    "or one page), or an answer in chat, so calling preset is also how you suggest an exhibit; don't ask in chat first. "
+                    "new exhibit, call preset first (no name needed), before you plan or research it. The user picks "
+                    "how it opens, or an answer in chat, so calling preset is also how you suggest an exhibit; don't ask in chat first. "
                     "If a result says [USER_CHOSE_CHAT], answer in chat and don't call exhibit again for that "
                     "request.\n\n"
                     "Send the page with show, in html or as a saved file in html_file (better for long pages). To "
@@ -7811,8 +8025,8 @@ class ExhibitTool(Tool):
                             "type": "string",
                             "enum": list(_ACTIONS),
                             "description": (
-                                "show: create an exhibit or add a new version; preset: before writing a new exhibit, "
-                                "the user picks how it opens; list: list exhibits; gallery: open the "
+                                "show: create an exhibit or add a new version; preset: call it first for a new exhibit, "
+                                "before planning or researching it; the user picks how it opens; list: list exhibits; gallery: open the "
                                 "Exhibits page in the user's browser, showing all their exhibits; read: get an "
                                 "exhibit's saved data (and HTML with include_html); open: reopen an exhibit; delete: "
                                 "remove an exhibit (the user confirms in a dialog); stop: stop the local exhibit server."
@@ -7854,7 +8068,9 @@ class ExhibitTool(Tool):
                             "type": "string",
                             "description": (
                                 "With show, instead of html: the full path of an .html file you saved with "
-                                "write_file. Use it for long pages, or if sending html didn't work."
+                                "write_file. Use it for long pages, or if sending html didn't work. Only to send a "
+                                "page whole: once the exhibit is shown, change it with edits, not by editing or "
+                                "rewriting the file."
                             ),
                         },
                         "summary": {

@@ -94,6 +94,66 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertIn("<li>Sunscreen</li>", page)
         self.assertEqual(page.count("<!doctype html>"), 1)  # the stored page isn't wrapped twice
 
+    def test_gallery_pictures_are_made_once_and_kept(self):
+        # 0.4.3: the gallery ran every exhibit as two live pages (266 for 133 exhibits): slow to load and scroll.
+        # Each version is pictured once, light and dark, kept, and made again when its saved data changes.
+        exhibit = self.show(html="<style>@media (prefers-color-scheme: dark){body{background:#111;color:#eee}}</style>"
+                                 "<h1>Rent</h1><p>1500</p>")
+        xid, base = exhibit["exhibit_id"], exhibit["url"].split("/e/")[0] + "/"
+        with mock.patch.object(MOD, "_pdf_browser", return_value=None):  # no browser: no picture, a live page instead
+            self.assertIsNone(MOD._gallery_picture(xid, 1))
+            self.assertEqual(_http(f"{base}thumb/{xid}/1")[0], 404)
+        self.assertIsNone(MOD._gallery_picture(xid, 9))  # no such version
+        if MOD._pdf_browser() is None:
+            return
+        light, dark = MOD._gallery_picture(xid, 1), MOD._gallery_picture(xid, 1, dark=True)
+        self.assertTrue(light.read_bytes().startswith(b"\x89PNG") and dark.read_bytes().startswith(b"\x89PNG"))
+        self.assertNotEqual(light.read_bytes(), dark.read_bytes())
+        with mock.patch.object(MOD.subprocess, "run", side_effect=AssertionError("made again")):
+            self.assertEqual(MOD._gallery_picture(xid, 1), light)  # kept
+            with _NO_PROXY.open(f"{base}thumb/{xid}/1", timeout=5) as served:
+                self.assertEqual(served.headers.get("Content-Type"), "image/png")
+                self.assertTrue(served.read().startswith(b"\x89PNG"))
+        os.utime(light, (light.stat().st_mtime - 60,) * 2)  # made a minute before the data changes
+        MOD._apply_data_op(xid, {"op": "set", "key": "rent", "value": 1600})
+        self.assertFalse(MOD._picture_fresh(light))  # saved data changed: made again on the next request
+
+    def test_fixes_go_through_edits_even_for_a_page_sent_as_a_file(self):
+        # 2026-11-26: agents that sent a long page as an html_file fixed it by rewriting the file whole each time
+        # (and WorkSwarm makes them read it before overwriting), so each fix put the page in the chat twice.
+        self.assertIn("if you sent it as an html_file, don't edit or rewrite that file, send the edits instead", MOD._EDITS_HINT)
+        self.assertIn("once the exhibit is shown, change it with edits, not by editing or", TOOL_FILE.read_text(encoding="utf-8"))
+        skill = (TOOL_FILE.parent.parent / "skills" / "exhibit" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("once the exhibit is shown, change it with `edits` (below), never by editing, rewriting or re-sending the file", skill)
+
+    def test_preset_comes_before_planning(self):
+        # DeepSeek v4 Pro (2026-11-19) spent 37-155 s planning the whole page before calling preset, then planned
+        # again after the answer. preset is the next call after the instructions; the plan comes after the answer.
+        text = TOOL_FILE.read_text(encoding="utf-8")
+        self.assertIn("call preset first (no name needed), before you plan or research it", text)
+        self.assertIn("preset: call it first for a new exhibit", text)
+        skill = (TOOL_FILE.parent.parent / "skills" / "exhibit" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("your next call after reading these instructions, before you plan the page", skill)
+        self.assertIn("After `preset` has answered and before writing, plan each section", skill)
+
+    def test_headless_browser_runs_without_background_services(self):
+        # 2026-11-25: Edge sometimes took ~15 s to shut down after the page was done, so 1 show in 30 took ~20 s.
+        # Every headless run (render check, slide and page outlines, PDF export) starts with its background
+        # services off.
+        commands = []
+        def fake_run(cmd, **kwargs):
+            commands.append(cmd)
+            raise OSError("no browser here")
+        with mock.patch.object(MOD, "_pdf_browser", return_value="edge.exe"), mock.patch.object(MOD.subprocess, "run", fake_run):
+            MOD._headless_dom("http://127.0.0.1:1/x", 1000, 5)
+            xid = self.show(html="<h1>Report</h1><p>Text</p>")["exhibit_id"]
+            try: MOD._export_pdf(xid, None)
+            except Exception: pass
+        self.assertGreaterEqual(len(commands), 2)
+        for cmd in commands:
+            for flag in ("--disable-background-networking", "--disable-component-update", "--disable-breakpad"):
+                self.assertIn(flag, cmd)
+
     def test_item_rail_makes_room_in_a_narrow_window(self):
         # 0.4.3: in a narrow window the content runs to the edge, and the rail's buttons were drawn on top of it.
         # The page gets a gutter while there's no room (Page and Document views; the slides keep room at their
@@ -103,6 +163,34 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertIn("room ? right + GUTTER + NEED <= width : right + NEED > width", items)
         self.assertIn("!window.__exhibitMoldView", items)
         self.assertIn("scale = Math.min(1, (room - 32) / W);", MOD._DOCUMENT_SCRIPT)
+
+    def test_edits_without_an_id_go_to_this_chats_exhibit(self):
+        # 0.4.3 testing (Toronto): edits sent without exhibit_id were refused; told to add the id, the agent re-sent
+        # the id without its edits 12 times. Edits with no id change the exhibit this chat last made or changed.
+        mine = MOD._run({"action": "show", "title": "Mine", "html": "<p>Rent is 1500</p>"}, "web_a1")["exhibit_id"]
+        MOD._run({"action": "show", "title": "Other chat", "html": "<p>Rent is 1500</p>"}, "web_b2")
+        changed = MOD._run({"action": "show", "edits": [{"old": "1500", "new": "1600"}]}, "web_a1")
+        self.assertEqual((changed["exhibit_id"], changed["version"]), (mine, 2))
+        self.assertIn("1600", MOD._exhibit_html(mine, None)[0])
+        orphan = self.call(action="show", edits=[{"old": "1500", "new": "1700"}])  # no chat, no exhibit of its own
+        self.assertEqual(orphan["error_code"], "invalid_input")
+        # A change whose edits didn't come with it is told how the call should look, with its own id.
+        bare = self.call(action="show", exhibit_id=mine)
+        self.assertEqual(bare["error_code"], "missing_html")
+        self.assertIn(f'"exhibit_id": "{mine}", "edits": [', bare["error"])
+
+    def test_show_refuses_the_same_page_again(self):
+        # 0.4.3: agents meaning to change an exhibit re-sent its unchanged file, and each call saved a copy and
+        # reported success (2026-11-18: 12 copies in 5 exhibits, up to 4 in a turn).
+        page = "<!doctype html><html><head><title>T</title></head><body><p>Rent</p></body></html>"
+        xid = self.show(html=page)["exhibit_id"]
+        again = self.call(action="show", exhibit_id=xid, html=page)
+        self.assertEqual((again["success"], again["error_code"]), (False, "no_change"), again)
+        self.assertIn("exactly version 1", again["error"])
+        self.assertEqual(len(MOD._load_meta(xid)["versions"]), 1)
+        # A changed page, or the same page under a new title, is saved.
+        self.assertTrue(self.call(action="show", exhibit_id=xid, html=page.replace("Rent", "Lease"))["success"])
+        self.assertTrue(self.call(action="show", exhibit_id=xid, html=page.replace("Rent", "Lease"), title="New name")["success"])
 
     def test_show_edits_that_miss_save_nothing_and_say_why(self):
         xid = self.show(html="<p>Rent is 1500 a month.</p><p>Food</p><p>Food</p>")["exhibit_id"]
@@ -242,8 +330,10 @@ class ExhibitToolTests(unittest.TestCase):
         exhibit = self.show()
         missing = self.call(action="show", exhibit_id=exhibit["exhibit_id"], open=True)
         self.assertEqual(missing["error_code"], "missing_html")
-        self.assertIn("Your call had only: action, exhibit_id, open.", missing["error"])
+        self.assertIn("your call had only action, exhibit_id, open,", missing["error"])
         self.assertIn("html_file", missing["error"])
+        new = self.call(action="show", title="New", open=True)  # a new exhibit's call: the general wording
+        self.assertIn("Your call had only: action, title, open.", new["error"])
 
     def test_slides_preset_has_no_controls_of_its_own_and_fits_its_text(self):
         page = (LEGACY_PRESETS / "slides.html").read_text(encoding="utf-8")
@@ -520,7 +610,9 @@ class ExhibitToolTests(unittest.TestCase):
         exhibit = self.show()
         base = exhibit["url"].split("/e/")[0]
         gallery = _http(base + "/")[2]
-        self.assertIn(f'src="/{base.split("/")[-1]}/raw/{exhibit["exhibit_id"]}/1?thumb=1&b={MOD._page_version()}"', gallery)
+        # The live page is the fallback when no picture can be made (0.4.3), and pictures draw the calm copy too.
+        self.assertIn(f'data-live="/{base.split("/")[-1]}/raw/{exhibit["exhibit_id"]}/1?thumb=1&amp;b={MOD._page_version()}"', gallery)
+        self.assertIn("animation:none!important", _http(f"{base}/raw/{exhibit['exhibit_id']}/1?snap=1")[2])
         calm = _http(f"{base}/raw/{exhibit['exhibit_id']}/1?thumb=1")[2]
         self.assertIn('Object.defineProperty(window, "Chart"', calm)
         self.assertIn("animation:none!important", calm)
@@ -758,7 +850,7 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertNotIn("`table: false` hides the table", skill)
         self.assertIn("It runs once when the chart first draws", skill)
         # Skill trim (2026-11-10): preset before gathering data, scripted counts, which chart for what.
-        self.assertIn("before you gather data or read files for it", skill)
+        self.assertIn("before you plan the page, gather data or read files for it", skill)
         self.assertIn("count them with a script, not by reading", skill)
         # 0.4.0: the chooser asks the reader's question and covers the kit's 17 types.
         self.assertIn("| How did it change over time? | `line`", skill)
@@ -1288,7 +1380,11 @@ class ExhibitToolTests(unittest.TestCase):
         self.assertNotRegex(body, r'class="ico[ "]')  # no letter icons (icon-btn is a button)
         self.assertNotIn('id="expand"', body)  # collapsed column comes back via the rail only
         self.assertIn(f'data-close="{exhibit["exhibit_id"]}"', body)  # open as a tab in the rail
-        self.assertIn('class="thumb"><iframe loading="lazy"', body)
+        # 0.4.3: thumbnails are pictures (light and dark), not live pages; a live page only if no picture can be made.
+        self.assertIn('class="thumb"><picture><source media="(prefers-color-scheme: dark)"', body)
+        self.assertIn(f'thumb/{exhibit["exhibit_id"]}/1?b=', body)
+        self.assertIn('data-live="', body)
+        self.assertNotIn("<iframe", body.split("<main>")[1].split("</main>")[0])
         self.assertIn('class="nav-row on"', body)  # Exhibits Gallery link, current page
         self.assertIn("Exhibits Gallery</a>", body)
         self.assertNotIn('id="results-section"', body)  # search filters the gallery, not a list in the column
@@ -1486,7 +1582,7 @@ class ExhibitToolTests(unittest.TestCase):
         if MOD._pdf_browser() is None:
             return
         os.environ.pop("EXHIBIT_NO_RENDER_CHECK", None)
-        again = self.show(html=page, exhibit_id=exhibit["exhibit_id"])
+        again = self.show(html=page + "<!-- v2 -->", exhibit_id=exhibit["exhibit_id"])  # the same page is refused
         self.assertNotIn("note", again)
         self.assertEqual(again["page_text"], "ticks 2, streak 5")
         self.assertEqual(MOD._read_data(exhibit["exhibit_id"]), {"streak": 5})  # the check saved nothing for real
@@ -1547,6 +1643,8 @@ class ExhibitToolTests(unittest.TestCase):
             "funnel": {"data": {"Seen": 100, "Tried": 40, "Paid": 9}}, "treemap": {"data": {"G / a": 3, "G / b": 2, "c": 4}},
             "sunburst": {"data": {"G / a": 3, "G / b": 2, "c": 4}}, "sankey": {"data": {"In → Out": 5, "In → Lost": 2}},
             "radar": {"x": ["p", "q", "r"], "series": two},
+            "candlestick": {"x": x, "series": {"Open": [10, 11, 10.4], "Close": [11, 10.5, 11.2], "Low": [9.8, 10.2, 10.1],
+                                               "High": [11.2, 11.4, 11.5], "5-day average": [10.5, 10.8, 10.9]}},
         }
         self.assertEqual(set(specs), set(MOD._CHART_TYPES))
         calls = "".join(f'<div id="c-{k}"></div><script>exhibit.chart("#c-{k}", {json.dumps({"type": k, "title": k, "yLabel": "Units", **v})})</script>'
@@ -1609,6 +1707,12 @@ class ExhibitToolTests(unittest.TestCase):
         point = "<p>Reflect leads at 37, two ahead of recall, mostly on multi-session questions.</p>"
         shown = self.show(html="<h1>Scores</h1>" + chart + recite + point)
         self.assertIn("“Correct answers by setup” repeats the chart's own title", shown["note"])
+        # A paragraph above the chart is not a heading, even when it shares the title's words (café, 2026-11-26:
+        # the note came back four times under "Where 2025 gained ground" until the chart lost its title).
+        para = self.show(html='<h2>Where 2025 gained ground</h2><p>Every month of 2025 beat the same month in 2024.</p>'
+                              '<div id="d"></div><script>exhibit.chart("#d", {type: "bar", title: "Change vs 2024, by month", '
+                              'yLabel: "Dollars", x: ["Jan", "Feb"], series: {Change: [1300, 1500]}})</script>')
+        self.assertNotIn("repeats the chart's own title", para.get("note", ""))
         # No yLabel: the value axis has no name or unit (every chart in the capstone runs). Named, with a
         # direction: the kit writes it on the axis and the note goes away.
         self.assertIn("The value axis of “Correct answers by setup” has no name", shown["note"])
@@ -1718,6 +1822,29 @@ class ExhibitToolTests(unittest.TestCase):
         read = self.call(action="read", exhibit_id=shown["exhibit_id"])
         self.assertEqual((read["slides"], read["pages"]), (slides, pages))
         self.assertTrue((MOD._exhibit_dir(shown["exhibit_id"]) / "outline-v1.json").is_file())
+
+    def test_the_pages_own_drawings_are_items_too(self):
+        # 0.4.3: only kit charts and diagrams had the item rail, so a map, a simulation or a chart drawn by hand
+        # (13 of 144 exhibits drew data charts themselves) had no Export or Reference. Every sizeable SVG and
+        # canvas of the page's own is an item now, named like the rest; icons and the kits' own parts aren't.
+        self.assertTrue(MOD._has_items('<svg viewBox="0 0 400 300"></svg>'))
+        self.assertTrue(MOD._has_items("<script>document.body.append(document.createElement('canvas'))</script>"))
+        self.assertTrue(MOD._has_items("<script>document.createElementNS('http://www.w3.org/2000/svg', 'svg')</script>"))
+        self.assertTrue(MOD._has_items('<script type="module">import * as THREE from "three";</script>'))  # a library's canvas
+        self.assertTrue(MOD._has_items('<script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>'))
+        self.assertFalse(MOD._has_items("<p>Just text</p>"))
+        self.assertTrue(MOD._ITEM_ID_RE.match("drawing:route-map") and MOD._ITEM_ID_RE.match("drawing:3"))
+        self.assertIn('railKind(it) + " \\"" + it.name', TOOL_FILE.read_text(encoding="utf-8"))  # its reference says drawing
+        if MOD._pdf_browser() is None:
+            self.skipTest("needs Edge or Chrome")
+        os.environ.pop("EXHIBIT_NO_RENDER_CHECK", None)
+        icon = '<button><svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg> Play</button>'
+        page = ('<main style="max-width:960px;margin:0 auto"><h1>Trip</h1><h2>Where we drove</h2>' + icon
+                + '<svg id="route" aria-label="Route map" width="600" height="300"><rect width="600" height="300" fill="#eee"/></svg>'
+                + '<h2>Speed over time</h2><figure><canvas id="speed" width="500" height="240"></canvas>'
+                + "<figcaption>Speed</figcaption></figure></main>")
+        has = [h for p in self.show(html=page)["pages"] for h in p.get("has", [])]
+        self.assertEqual(has, ["drawing: Route map", "drawing: Speed over time"])
 
     def test_page_rules_in_a_real_browser(self):
         if MOD._pdf_browser() is None:
