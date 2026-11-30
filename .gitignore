@@ -1,4 +1,7 @@
 plugin/dist/
 __pycache__/
+# `just dev` cache: JiuwenSwarm checkout, its venv and the swarm data root
+.cache/
 # Log output from openjiuwen when tests run with its real package installed
 logs/
+eval/out/
