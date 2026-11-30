@@ -40,19 +40,17 @@ Lets WorkSwarm build exhibits for you: interactive pages like reports, explainer
 
 ### 0.4.4
 
-- **Faster and fewer retries:**
-  - Fixed issue where agents got stuck re-sending the same page or calls that were missing the page or the edits. Unchanged pages are refused, edits without an exhibit go to the chat's latest one, and identical failed calls are stopped after 3
-  - Fixed issue where a page the agent had just saved wasn't filled in when its show call came without it (seen with deepseek-v4-flash)
-  - Agents now fix pages with small edits instead of rewriting the whole file, and ask how to view the exhibit before planning it
-  - Page checks run about 30% faster (the hidden browser starts without its background services)
-  - Gallery thumbnails are now saved pictures instead of live pages: the gallery loads and scrolls much faster
-- **Charts & Visuals:**
+- **Improved ECharts:**
   - Charts and drawings made without the kits (maps, simulations, hand-drawn charts) now get Export and Reference buttons too
   - Added candlestick (K-line) charts
-  - Charts accept any ECharts setting through options (reference lines, shaded bands, striped bars)
 - **Improvements / Bug Fixes:**
-  - Fixed issue where a paragraph above a chart was reported as a heading repeating the chart's title, sending agents round in circles
-
+  - Fixed issue where a paragraph above a chart was confused with the chart's title
+  - Fixed issue where small changes triggered rewrites of the entire exhibit
+  - Fixed issue where WorkSwarm, particularly with less powerful LLMs, gets stuck in a cycle trying to update an exhibit without providing the file it wants to update, repeated retries with no changes are now rejected
+  - Fixed issue where exhibit renders don't show recent saves by the agent
+  - Fixed issue where WorkSwarm starts planning the exhibit before the user says how they want to view it
+  - Hidden browser used for testing Exhibit now loads about 30% faster due to getting rid of unnecessary background servces
+  - Exhibits thumbnail in Gallery are now still images instead of live pages to improve performances
 ### 0.4.3
 
 - Moderate UI improvements
