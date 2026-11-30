@@ -18,6 +18,55 @@ is not counted here; nor is the eval harness's browser.
 **Percentages** are stated against an explicit denominator. `measured` means the number comes
 from the artifacts above; `est.` means arithmetic on code paths that were never timed.
 
+## Status (2026-11-30)
+
+Fixes 1–3 have landed in `plugin/exhibit/tools/exhibit_tool.py` (`rollPreviews` in the gallery
+script). Fixes 4–8 are untouched.
+
+- **A rolling window.** The window is 1.5 times the gallery's height, centred on what is shown,
+  and comes first: its pictures are asked for four at a time (as many as the plugin makes at
+  once), nearest the middle first, so the rows on screen never wait behind rows scrolled past.
+  A live page exists only inside the window and is removed when its row leaves it.
+- **Pictures ahead of the scroll.** Once the window is served, the other rows' pictures are asked
+  for two at a time, those the scroll is heading for first. An idle 200-exhibit gallery had all
+  200 pictures after 56 s, and a jump to the bottom was then instant (2.2 s without).
+- **Kept pictures after an update.** The build id is a hash of the tool file, so every plugin
+  update (and every edit in development) made all pictures out of date and the gallery blank
+  again. An out-of-date picture is now served at once and made again in the background (two
+  workers). After a build change: visible previews ready in 0.34 s instead of 1.8 s, and no blank
+  rows while scrolling at 600 px/s (6 of the ~11 in view before).
+- **Still slow: a first visit.** With no picture kept, each one costs a headless browser: 0.2–0.3 s
+  for a text page, 0.3 s for a chart, 0.6 s for a diagram, of which ~0.17 s is the browser
+  starting. The first screen takes ~2 s, and scrolling at once at 600 px/s shows ~7 of ~11 rows
+  blank (unchanged). Next levers: one browser kept running, or picturing at `show`.
+- **Which path the numbers belong to.** The ~4.2 s in the summary was measured on live preview
+  pages, which 0.4.4 only shows when no picture can be made (on the measuring box no browser could
+  start). Where pictures work, 0.4.4 was already at ~0.2 s of main-thread time on open; there the
+  change saves browser launches, not time. Measured 2026-11-30, headless Chromium, single runs:
+
+  | | 0.4.4 | now |
+  |---|---|---|
+  | 200 exhibits, pictures: requests on open | 46 | 11 |
+  | visible previews ready, cold / warm | 2.1 s / 0.65 s | ~2.3 s / 0.6 s |
+  | requests after a fast scroll to the bottom, cold | 200 | 55 |
+  | 60 exhibits, no picture: live pages on open | 46 | 11 |
+  | main-thread time on open | 3.06 s | 1.17 s |
+  | live pages after scrolling to the bottom | 60 | 13 |
+
+- **Scrolling does ask for pictures.** An earlier version of this note said "none while
+  scrolling"; that came from `eval/speed_check.py`, whose scroll step uses `window.scrollTo` while
+  the list scrolls inside `<main>`, so it never moved. Before the rolling window, a fast scroll to
+  the bottom of a cold 200-exhibit gallery asked for all 200 pictures, and the rows at the bottom
+  waited 20 s behind them; now they are ready 1.7 s after arriving.
+- **The picture browser.** `_pdf_browser` finds the Chromium Playwright downloaded; when its
+  `libnspr4`/`libnss3` are missing, `_ensure_browser_libs` fetches the two packages with
+  `apt-get download` and unpacks them under `~/.cache/exhibit/browser-libs` (no root). The live
+  page remains the fallback when no picture can be made. `#files` is rendered `hidden`.
+- **References below are stale.** The line numbers in sections 1–8 are those of the 0.4.3 file,
+  whose gallery still put the iframes in the HTML. Section 8's two references are not a theme
+  broadcast, and none was found in the gallery script. "How to verify" predates pictures:
+  `speed_check.py` counts only live-page requests.
+
 ## Summary
 
 | # | Where | Timesave | % saved | Of what | Confidence |

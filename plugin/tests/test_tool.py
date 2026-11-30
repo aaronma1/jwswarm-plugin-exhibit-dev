@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -116,7 +117,14 @@ class ExhibitToolTests(unittest.TestCase):
                 self.assertTrue(served.read().startswith(b"\x89PNG"))
         os.utime(light, (light.stat().st_mtime - 60,) * 2)  # made a minute before the data changes
         MOD._apply_data_op(xid, {"op": "set", "key": "rent", "value": 1600})
-        self.assertFalse(MOD._picture_fresh(light))  # saved data changed: made again on the next request
+        self.assertFalse(MOD._picture_fresh(light))  # saved data changed
+        # 2026-11-30: an out-of-date picture is shown at once and made again behind it (a gallery was blank,
+        # then filled in at a few pictures a second, after every plugin update).
+        self.assertEqual(MOD._gallery_picture(xid, 1), light)
+        deadline = time.monotonic() + 30
+        while not MOD._picture_fresh(light) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(MOD._picture_fresh(light))
 
     def test_fixes_go_through_edits_even_for_a_page_sent_as_a_file(self):
         # 2026-11-26: agents that sent a long page as an html_file fixed it by rewriting the file whole each time
@@ -1024,8 +1032,8 @@ class ExhibitToolTests(unittest.TestCase):
         # 0.4.2: with __COMPAT_LAYER=DetectorsAppHealth inherited from a parent app, Edge relaunched itself,
         # --dump-dom's output was lost and every render check silently reported nothing.
         with mock.patch.dict(os.environ, {"__COMPAT_LAYER": "DetectorsAppHealth"}):
-            self.assertNotIn("__COMPAT_LAYER", MOD._browser_env())
-            self.assertEqual(MOD._browser_env().get("EXHIBIT_HOME"), self.tmp.name)
+            self.assertNotIn("__COMPAT_LAYER", MOD._browser_env("msedge.exe"))
+            self.assertEqual(MOD._browser_env("msedge.exe").get("EXHIBIT_HOME"), self.tmp.name)
 
     def test_slides_give_a_picture_room_before_its_text(self):
         # 0.4.2 testing: a mind map kept with its slide's callout was drawn at 3.8 px labels (8 px alone), and a
@@ -1476,16 +1484,16 @@ class ExhibitToolTests(unittest.TestCase):
         # The PDF export lays the pages out in paper form from the start.
         exhibit = self.show(html='<pre class="exhibit-diagram">flowchart LR\n A-->B</pre>')
         captured = {}
+        if MOD._pdf_browser() is None:  # before the mocked run: finding the browser may check its libraries
+            self.skipTest("no Edge or Chrome")
         real_run = MOD.subprocess.run
         def fake_run(command, **kw):
-            source = Path([c for c in command if c.startswith("file:")][0].replace("file:///", ""))
+            source = Path([c for c in command if c.startswith("file:")][0].replace("file://", "", 1))
             captured["page"] = source.read_text(encoding="utf-8")
             Path([c for c in command if c.startswith("--print-to-pdf=")][0].split("=", 1)[1]).write_bytes(b"%PDF-1.4\n%%EOF")
             return types.SimpleNamespace(returncode=0)
         MOD.subprocess.run = fake_run
         try:
-            if MOD._pdf_browser() is None:
-                self.skipTest("no Edge or Chrome")
             MOD._export_pdf(exhibit["exhibit_id"], None)
         finally:
             MOD.subprocess.run = real_run
