@@ -12,6 +12,7 @@ import html as html_lib
 import http.client
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -493,9 +494,18 @@ main { flex:1; min-width:0; overflow-y:auto; }
 .card:focus-visible, .file-row:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .thumb { height:180px; position:relative; overflow:hidden; background:var(--thumb); border-bottom:1px solid var(--line); }
 .thumb iframe { position:absolute; top:0; left:0; width:300%; height:300%; border:0; transform:scale(.3334);
-  transform-origin:0 0; pointer-events:none; }
-.thumb picture, .thumb img { position:absolute; inset:0; display:block; width:100%; height:100%; }
+  transform-origin:0 0; pointer-events:none; z-index:1; }
+.thumb picture, .thumb img { position:absolute; inset:0; display:block; width:100%; height:100%; z-index:1; }
 .thumb img { object-fit:cover; object-position:left top; border:0; }
+/* Until a preview paints: the card reads as complete, with a quiet placeholder instead of a hole. */
+.thumb-skel { position:absolute; inset:0; z-index:0; background:var(--thumb); }
+.thumb-skel::before, .thumb-skel::after { content:""; position:absolute; left:16px; border-radius:5px;
+  background:var(--line); opacity:.55; }
+.thumb-skel::before { top:16px; width:38%; height:10px; }
+.thumb-skel::after { top:32px; width:60%; height:8px; opacity:.35; }
+.thumb.mini .thumb-skel::before { top:9px; left:9px; width:50%; height:6px; }
+.thumb.mini .thumb-skel::after { top:20px; left:9px; width:65%; height:5px; }
+.thumb.ready .thumb-skel { display:none; }
 .card-body { padding:16px 20px 18px; }
 .card-title { font-size:17px; font-weight:700; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2;
   -webkit-box-orient:vertical; overflow:hidden; }
@@ -1754,12 +1764,15 @@ class _Handler(BaseHTTPRequestHandler):
                 dark = query.get("dark", [""])[0] == "1"
                 try:
                     picture = _gallery_picture(parts[1], int(parts[2]), dark)
-                except _ToolFailure:
-                    picture = None
-                if picture is None:
+                    data = picture.read_bytes() if picture else None
+                except (_ToolFailure, OSError):
+                    picture = data = None
+                if data is None:
                     self._send(404, "Not found", "text/plain")  # the gallery shows a live preview instead
                 else:
-                    self._send(200, picture.read_bytes(), "image/png", cache="private, max-age=60")
+                    # An out-of-date picture (it is being made again) isn't kept, so the next load shows the new one.
+                    current = picture.name == _picture_path(parts[1], int(parts[2]), dark).name and _picture_fresh(picture)
+                    self._send(200, data, "image/png", cache="private, max-age=60" if current else "no-store")
             elif len(parts) == 3 and parts[0] == "api" and parts[2] == "export":
                 if self._cross_site():
                     self._json(403, {"error": "Cross-site request refused."})
@@ -2388,12 +2401,15 @@ Starting one from this page isn’t available yet.</p></aside>
             created = f'Created {html_lib.escape(_stamp(meta.get("created", "")))}'
             # A picture of the latest version (light or dark, as the system is), made once and kept; the live
             # page (data-live) only if there's no picture (no browser to make one). See _gallery_picture.
+            # Both are requested only while the card or row is inside a window around what is shown (rollPreviews
+            # in the gallery script), so a large gallery doesn't start a page per exhibit while it is being parsed.
             latest, build = len(meta["versions"]), _page_version()
             picture = f"{base}thumb/{exhibit_id}/{latest}?b={build}"
             frame = (
-                f'<picture><source media="(prefers-color-scheme: dark)" srcset="{picture}&amp;dark=1">'
-                f'<img loading="lazy" decoding="async" alt="" data-id="{exhibit_id}" src="{picture}"'
+                f'<picture><source media="(prefers-color-scheme: dark)" data-srcset="{picture}&amp;dark=1">'
+                f'<img decoding="async" alt="" data-id="{exhibit_id}" data-src="{picture}"'
                 f' data-live="{base}raw/{exhibit_id}/{latest}?thumb=1&amp;b={build}"></picture>'
+                f'<span class="thumb-skel" aria-hidden="true"></span>'
             )
             href = f"{base}e/{exhibit_id}"
             icon = _kind_icon(_display_kind(meta))
@@ -2420,7 +2436,8 @@ Starting one from this page isn’t available yet.</p></aside>
                 f'<span class="file-date">{updated}</span><span class="file-date">{created}</span></a>{more}</div>'
             )
         if cards:
-            body = f'<div class="recent" id="recent">{"".join(cards)}</div><div class="files" id="files">{"".join(rows)}</div>'
+            body = (f'<div class="recent" id="recent">{"".join(cards)}</div>'
+                    f'<div class="files" id="files" hidden>{"".join(rows)}</div>')
         else:
             body = (
                 '<div class="empty"><strong>No exhibits yet</strong>Ask WorkSwarm for a chart, calculator or '
@@ -2438,6 +2455,80 @@ const files = document.getElementById("files");
 let cards = [...document.querySelectorAll(".card-wrap")];
 let rows = [...document.querySelectorAll(".file-wrap")];
 const input = document.getElementById("q");
+const galleryMain = document.querySelector("main");
+const PREVIEW_WINDOW = 1.5;  // previews exist inside a window this many times the gallery's height, centred on what is shown
+const PICTURES_AT_ONCE = 4;  // pictures asked for at once: as many as the plugin makes at once (_picture_slots)
+const PICTURES_AHEAD = 2;  // of those, how many may be for rows outside the window
+let asking = 0, pictureFailed = false, lastTop = 0, heading = 1;  // heading: which way the list last moved
+// A preview is a picture; when no picture can be made it is a live, read-only page instead. The window
+// rolls with the scroll and comes first: its pictures are asked for a few at a time, the nearest to the
+// middle first, so the rows on screen never wait behind rows scrolled past. Once the window is served,
+// the pictures of the other rows are asked for too, two at a time (so a row that scrolls in finds a free
+// slot), those the scroll is heading for before those behind it, nearest first: a first visit makes them
+// ahead of the scroll instead of on arrival.
+// A live page exists only inside the window, and is removed when its row leaves it.
+// A card and its list row share one preview: only the visible one.
+function previewWindow() {
+  const box = galleryMain ? galleryMain.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+  const pad = (box.bottom - box.top) * (PREVIEW_WINDOW - 1) / 2;
+  return { top: box.top - pad, bottom: box.bottom + pad };
+}
+function askPicture(img) {
+  img.dataset.asked = "1";
+  asking += 1;
+  let waiting = true;
+  const settled = () => { if (waiting) { waiting = false; asking -= 1; rollPreviews(); } };
+  img.addEventListener("load", settled, { once: true });
+  img.addEventListener("error", settled, { once: true });
+  const source = img.parentNode.querySelector("source[data-srcset]");
+  if (source) source.srcset = source.dataset.srcset;
+  img.src = img.dataset.src;
+}
+function mountLive(thumb, img) {  // no picture could be made (no browser): the live page
+  if (thumb.querySelector("iframe")) return;
+  const frame = document.createElement("iframe");
+  frame.loading = "lazy"; frame.tabIndex = -1; frame.title = "";
+  frame.setAttribute("aria-hidden", "true");
+  frame.setAttribute("sandbox", config.sandbox);
+  frame.dataset.id = img.dataset.id;
+  frame.addEventListener("load", () => thumb.classList.add("ready"));
+  frame.src = img.dataset.live;
+  thumb.appendChild(frame);
+}
+function rollPreviews() {
+  const win = previewWindow(), waiting = [], ahead = [], live = [], gone = [];
+  const middle = (win.top + win.bottom) / 2, nearest = (a, b) => a.far - b.far;
+  const top = galleryMain ? galleryMain.scrollTop : window.scrollY;
+  if (top !== lastTop) { heading = top > lastTop ? 1 : -1; lastTop = top; }
+  for (const wrap of [...cards, ...rows]) {
+    const thumb = wrap.querySelector(".thumb");
+    const img = thumb && thumb.querySelector("img[data-live]");
+    if (!img) continue;
+    const r = wrap.closest("[hidden]") ? null : wrap.getBoundingClientRect();
+    const inside = r && r.bottom >= win.top && r.top <= win.bottom;
+    if (!inside) gone.push(thumb);
+    if (!r) continue;
+    if (img.dataset.failed) { if (inside) live.push([thumb, img]); }
+    else if (!img.dataset.asked) {
+      const off = (r.top + r.bottom) / 2 - middle;
+      (inside ? waiting : ahead).push({ img, far: Math.abs(off), behind: off * heading < 0 });
+    }
+  }
+  for (const thumb of gone) {
+    const frame = thumb.querySelector("iframe");
+    if (frame) { frame.remove(); thumb.classList.remove("ready"); }
+  }
+  for (const [thumb, img] of live) mountLive(thumb, img);
+  waiting.sort(nearest);
+  for (const { img } of waiting.slice(0, Math.max(0, PICTURES_AT_ONCE - asking))) askPicture(img);
+  if (waiting.length || pictureFailed) return;  // no looking ahead where pictures can't be made
+  ahead.sort((a, b) => a.behind - b.behind || nearest(a, b));
+  for (const { img } of ahead.slice(0, Math.max(0, PICTURES_AHEAD - asking))) askPicture(img);
+}
+let rollFrame = 0;
+function rollSoon() {
+  if (!rollFrame) rollFrame = requestAnimationFrame(() => { rollFrame = 0; rollPreviews(); });
+}
 function layout() {
   if (!recent) return;
   const q = input.value.trim().toLowerCase();
@@ -2447,6 +2538,7 @@ function layout() {
     files.classList.add("alone");
     files.hidden = false;
     document.getElementById("none").hidden = rows.some((row) => !row.hidden);
+    rollPreviews();
     return;
   }
   recent.hidden = false;
@@ -2456,9 +2548,11 @@ function layout() {
   rows.forEach((row, i) => { row.hidden = i < columns; });
   files.hidden = rows.length <= columns;
   document.getElementById("none").hidden = true;
+  rollPreviews();
 }
 input.addEventListener("input", layout);
 window.addEventListener("resize", layout);
+(galleryMain || window).addEventListener("scroll", rollSoon, { passive: true });  // the window rolls with the list
 try {
   const asked = new URLSearchParams(location.search).get("q");
   if (asked) { input.value = asked; history.replaceState(null, "", location.pathname); }
@@ -2530,17 +2624,22 @@ function applyPins() {
 window.afterPins = applyPins;  // pinning (the column's handler, which also handles these cards' pins) reorders the cards
 new ResizeObserver(layout).observe(document.querySelector("main"));
 layout();
-// Thumbnails are pictures. One that can't be made (no browser) becomes a live, read-only preview of the page.
+const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 120));
+idle(rollPreviews);  // catch previews the first layout ran before the grid had settled
+// A picture that can't be made (no browser) becomes a live, read-only preview while it is inside the
+// window; outside it the skeleton stays, and a failed card out of view never opens a page.
 document.addEventListener("error", (e) => {
   const img = e.target;
   if (!(img instanceof HTMLImageElement) || !img.dataset.live || !img.closest(".thumb")) return;
-  const frame = document.createElement("iframe");
-  frame.loading = "lazy"; frame.tabIndex = -1; frame.title = "";
-  frame.setAttribute("aria-hidden", "true");
-  frame.setAttribute("sandbox", config.sandbox);
-  frame.dataset.id = img.dataset.id;
-  frame.src = img.dataset.live;
-  img.closest("picture").replaceWith(frame);
+  img.dataset.failed = "1";
+  pictureFailed = true;
+  const picture = img.closest("picture");
+  if (picture) picture.hidden = true;
+  rollSoon();
+}, true);
+document.addEventListener("load", (e) => {
+  const img = e.target;
+  if (img instanceof HTMLImageElement && img.closest(".thumb")) img.closest(".thumb").classList.add("ready");
 }, true);
 // Live previews are read-only: they can load saved data, but nothing they write is kept.
 window.addEventListener("message", async (event) => {
@@ -4967,11 +5066,21 @@ _PDF_TIMEOUT = 90
 _PDF_RENDER_CSP = "; ".join(part for part in _PAGE_CSP.split("; ") if not part.startswith("sandbox "))
 
 
-def _browser_env() -> dict[str, str]:
+def _playwright_browser(browser: str) -> bool:
+    """A Chromium that Playwright downloaded (not a system Chrome), so the plugin's own lib cache applies."""
+    return any(part in browser for part in ("ms-playwright", "chrome-headless-shell", "/chromium-"))
+
+
+def _browser_env(browser: str) -> dict[str, str]:
     """The environment for the headless browser. Without __COMPAT_LAYER: a Windows compatibility layer in it
     (a parent app's, like DetectorsAppHealth) makes Edge relaunch itself in a new process, so --dump-dom's
-    output never reaches us (the render check silently reports nothing) and the browser outlives the call."""
-    return {k: v for k, v in os.environ.items() if k.upper() != "__COMPAT_LAYER"}
+    output never reaches us (the render check silently reports nothing) and the browser outlives the call.
+    LD_LIBRARY_PATH adds the libnspr4/libnss3 unpacked for Playwright's Chromium (see _ensure_browser_libs)."""
+    env = {k: v for k, v in os.environ.items() if k.upper() != "__COMPAT_LAYER"}
+    lib = _browser_lib_path()
+    if _playwright_browser(browser) and lib.is_dir():
+        env["LD_LIBRARY_PATH"] = str(lib) + ((":" + env["LD_LIBRARY_PATH"]) if env.get("LD_LIBRARY_PATH") else "")
+    return env
 
 
 # Edge's background services off for the headless runs (2026-11-25). With them on, Edge sometimes took ~15 s to shut
@@ -4987,7 +5096,9 @@ _QUIET_BROWSER = (
 
 
 def _pdf_browser() -> str | None:
-    """Path of a browser that can print headless: EXHIBIT_PDF_BROWSER, Edge, then Chrome."""
+    """Path of a browser that can print headless: EXHIBIT_PDF_BROWSER, Edge, Chrome, then the Chromium
+    that Playwright downloaded. The last one may need libnspr4/libnss3; _ensure_browser_libs puts them
+    in the plugin's cache without root."""
     local = os.environ.get("LOCALAPPDATA", "")
     candidates = [
         os.environ.get("EXHIBIT_PDF_BROWSER", ""),
@@ -4998,8 +5109,89 @@ def _pdf_browser() -> str | None:
         os.path.join(local, r"Google\Chrome\Application\chrome.exe") if local else "",
         shutil.which("msedge") or "",
         shutil.which("chrome") or "",
+        shutil.which("google-chrome") or "",
+        shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
     ]
-    return next((c for c in candidates if c and os.path.isfile(c)), None)
+    if os.name != "nt":
+        roots = [os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""), str(Path.home() / ".cache" / "ms-playwright")]
+        for root in roots:
+            if not root or not os.path.isdir(root):
+                continue
+            for pattern in ("chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+                            "chromium-*/chrome-linux/chrome", "chromium-*/chrome-linux64/chrome"):
+                candidates.extend(sorted(str(p) for p in Path(root).glob(pattern)))
+    found = next((c for c in candidates if c and os.path.isfile(c)), None)
+    if found:
+        _ensure_browser_libs(found)
+    return found
+
+
+_BROWSER_LIB_LOCK = threading.Lock()
+_BROWSER_LIBS_READY: set[str] = set()
+_BROWSER_LIBS_TRIED: set[str] = set()
+
+
+def _browser_lib_root() -> Path:
+    """Where Playwright's Chromium dependencies are unpacked when the system has none."""
+    explicit = os.environ.get("EXHIBIT_BROWSER_LIBS", "")
+    return Path(explicit) if explicit else Path.home() / ".cache" / "exhibit" / "browser-libs"
+
+
+def _browser_lib_path() -> Path:
+    return _browser_lib_root() / "usr" / "lib" / "x86_64-linux-gnu"
+
+
+def _missing_browser_libs(browser: str) -> list[str]:
+    """The shared libraries the loader can't find for `browser`, after the plugin's own lib dir."""
+    if os.name == "nt" or not shutil.which("ldd"):
+        return []
+    env = dict(os.environ)
+    lib = _browser_lib_path()
+    if lib.is_dir():
+        env["LD_LIBRARY_PATH"] = str(lib) + ((":" + env["LD_LIBRARY_PATH"]) if env.get("LD_LIBRARY_PATH") else "")
+    try:
+        done = subprocess.run(["ldd", browser], capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line.strip().split(" ")[0] for line in done.stdout.splitlines() if "not found" in line]
+
+
+def _ensure_browser_libs(browser: str) -> None:
+    """Playwright's Chromium needs libnspr4/libnss3, which a bare Ubuntu may not have. Without root,
+    fetch the two packages from apt and unpack them into the plugin's cache (best effort). A system
+    install wins: this only runs when the loader still can't find them."""
+    if browser in _BROWSER_LIBS_READY:
+        return
+    if not _missing_browser_libs(browser):
+        _BROWSER_LIBS_READY.add(browser)
+        return
+    with _BROWSER_LIB_LOCK:
+        if browser in _BROWSER_LIBS_READY or browser in _BROWSER_LIBS_TRIED:
+            return
+        _BROWSER_LIBS_TRIED.add(browser)  # one try per process, even if it fails
+        if not _missing_browser_libs(browser):
+            _BROWSER_LIBS_READY.add(browser)
+            return
+        if not (shutil.which("apt-get") and shutil.which("dpkg-deb")):
+            return
+        root = _browser_lib_root()
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="exhibit-browser-libs-", ignore_cleanup_errors=True) as work:
+            try:
+                done = subprocess.run(["apt-get", "download", "libnspr4", "libnss3"], cwd=work,
+                                      capture_output=True, text=True, timeout=180)
+            except (OSError, subprocess.TimeoutExpired):
+                return
+            if done.returncode != 0:
+                return
+            for deb in sorted(Path(work).glob("*.deb")):
+                try:
+                    subprocess.run(["dpkg-deb", "-x", str(deb), str(root)], capture_output=True, timeout=60)
+                except (OSError, subprocess.TimeoutExpired):
+                    return
+        if not _missing_browser_libs(browser):
+            _BROWSER_LIBS_READY.add(browser)
 
 
 def _export_pdf(exhibit_id: str, version: int | None, item: str | None = None,
@@ -5047,7 +5239,7 @@ def _export_pdf(exhibit_id: str, version: int | None, item: str | None = None,
         try:
             subprocess.run(
                 command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_PDF_TIMEOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=_browser_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=_browser_env(browser),
             )
         except subprocess.TimeoutExpired:
             raise _ToolFailure("pdf_failed", "The browser took too long to make the PDF.") from None
@@ -5418,7 +5610,7 @@ def _headless_dom(url: str, budget_ms: int, timeout: int) -> str | None:
             f"--user-data-dir={Path(work) / 'profile'}", "--dump-dom", url,
         ]
         try:
-            done = subprocess.run(command, capture_output=True, timeout=timeout, env=_browser_env(),
+            done = subprocess.run(command, capture_output=True, timeout=timeout, env=_browser_env(browser),
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (subprocess.TimeoutExpired, OSError):
             return None
@@ -5479,7 +5671,7 @@ def _outline(exhibit_id: str, version: int, kind: str, kept_any: bool = False) -
 # saved data changes (the page may show it) or the plugin build does (it draws pages differently).
 _PICTURE_SIZE = (1080, 648)  # the card's frame: 3 times a 360 x 216 card, as the live frames were
 _PICTURE_TIMEOUT = 40
-_picture_slots = threading.Semaphore(2)  # pictures made at once (one browser each)
+_picture_slots = threading.Semaphore(4)  # pictures made at once (one browser each)
 
 
 def _picture_path(exhibit_id: str, version: int, dark: bool) -> Path:
@@ -5498,9 +5690,54 @@ def _picture_fresh(path: Path) -> bool:
         return True  # no saved data
 
 
+def _picture_kept(path: Path) -> Path | None:
+    """The newest picture kept for this version and colour scheme, whatever build or saved data it was made with."""
+    kept = []
+    for old in path.parent.glob(f"{path.name.rsplit('-', 1)[0]}-*.png"):
+        try:
+            kept.append((old.stat().st_mtime, old))
+        except OSError:
+            pass
+    return max(kept)[1] if kept else None
+
+
+_PICTURE_LOCK = threading.Lock()
+_picture_waiting: queue.SimpleQueue = queue.SimpleQueue()
+_picture_queued: set[tuple[str, int, bool]] = set()
+_picture_workers: list[threading.Thread] = []
+
+
+def _picture_later(exhibit_id: str, version: int, dark: bool) -> None:
+    """Make a picture again in the background: two at a time, so the pictures a gallery is waiting for keep
+    at least two of the four slots."""
+    job = (exhibit_id, version, dark)
+    with _PICTURE_LOCK:
+        if job in _picture_queued:
+            return
+        _picture_queued.add(job)
+        while len(_picture_workers) < 2:
+            _picture_workers.append(threading.Thread(target=_picture_worker, name="exhibit-picture", daemon=True))
+            _picture_workers[-1].start()
+    _picture_waiting.put(job)
+
+
+def _picture_worker() -> None:
+    while True:
+        job = _picture_waiting.get()
+        try:
+            _make_picture(*job)
+        except Exception:  # noqa: BLE001 - the exhibit may be gone by now; the kept picture stays
+            pass
+        finally:
+            with _PICTURE_LOCK:
+                _picture_queued.discard(job)
+
+
 def _gallery_picture(exhibit_id: str, version: int, dark: bool = False) -> Path | None:
-    """The gallery's picture of a version (light or dark), made now if there's none up to date. None when it
-    can't be made (no browser, or the browser failed): the gallery then shows the live page."""
+    """The gallery's picture of a version (light or dark). One that is out of date (the saved data or the
+    plugin build changed since) is returned as it is and made again in the background, so a gallery isn't
+    blank after an update; with none kept, it is made now. None when it can't be made (no browser, or the
+    browser failed): the gallery then shows the live page."""
     meta = _load_meta(exhibit_id)
     exhibit_id = meta["id"]
     if not 1 <= version <= len(meta.get("versions") or []):
@@ -5508,6 +5745,17 @@ def _gallery_picture(exhibit_id: str, version: int, dark: bool = False) -> Path 
     path = _picture_path(exhibit_id, version, dark)
     if _picture_fresh(path):
         return path
+    if _pdf_browser() is None:
+        return None
+    kept = _picture_kept(path)
+    if kept is not None:
+        _picture_later(exhibit_id, version, dark)
+        return kept
+    return _make_picture(exhibit_id, version, dark)
+
+
+def _make_picture(exhibit_id: str, version: int, dark: bool) -> Path | None:
+    path = _picture_path(exhibit_id, version, dark)
     browser = _pdf_browser()
     if browser is None:
         return None
@@ -5520,24 +5768,25 @@ def _gallery_picture(exhibit_id: str, version: int, dark: bool = False) -> Path 
             command = [browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
                        "--disable-extensions", "--hide-scrollbars", *_QUIET_BROWSER, f"--window-size={_PICTURE_SIZE[0]},{_PICTURE_SIZE[1]}",
                        "--virtual-time-budget=5000", f"--user-data-dir={Path(work) / 'profile'}",
-                       f"--screenshot={shot}", *(["--force-dark-mode"] if dark else []), url]
+                       f"--screenshot={shot}", *(["--force-dark-mode", "--blink-settings=preferredColorScheme=0"] if dark else []), url]
             try:
-                subprocess.run(command, capture_output=True, timeout=_PICTURE_TIMEOUT, env=_browser_env(),
+                subprocess.run(command, capture_output=True, timeout=_PICTURE_TIMEOUT, env=_browser_env(browser),
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 data = shot.read_bytes()
             except (subprocess.TimeoutExpired, OSError):
                 return None
         if not data.startswith(b"\x89PNG"):
             return None
-        for old in path.parent.glob(f"picture-v{version}-{'dark' if dark else 'light'}-*.png"):
-            try:
-                old.unlink()
-            except OSError:
-                pass
         try:
             _atomic_write_bytes(path, data)
         except OSError:
             return None
+        for old in path.parent.glob(f"picture-v{version}-{'dark' if dark else 'light'}-*.png"):
+            if old != path:  # after the new one is in place: an older one may be on show until then
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
         return path
 
 
@@ -7704,11 +7953,20 @@ def _inject_bridge(page: str, thumbnail: bool = False, check: bool = False, exhi
     return _insert_in_head(page, scripts)
 
 
+class _QuietServer(ThreadingHTTPServer):
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # A browser drops a connection when it no longer wants the reply (a gallery thumbnail
+        # cancelled by navigation, a reload mid-load). That isn't an error worth a traceback.
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
+
+
 class _ExhibitServer:
     def __init__(self) -> None:
         self.token = secrets.token_urlsafe(18)
         handler = type("_BoundHandler", (_Handler,), {"token": self.token})
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.httpd = _QuietServer(("127.0.0.1", 0), handler)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="exhibit", daemon=True)
