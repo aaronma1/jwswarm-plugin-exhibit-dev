@@ -1488,7 +1488,8 @@ class ExhibitToolTests(unittest.TestCase):
             self.skipTest("no Edge or Chrome")
         real_run = MOD.subprocess.run
         def fake_run(command, **kw):
-            source = Path([c for c in command if c.startswith("file:")][0].replace("file://", "", 1))
+            link = [c for c in command if c.startswith("file:")][0]
+            source = Path(urllib.request.url2pathname(urllib.parse.urlparse(link).path))
             captured["page"] = source.read_text(encoding="utf-8")
             Path([c for c in command if c.startswith("--print-to-pdf=")][0].split("=", 1)[1]).write_bytes(b"%PDF-1.4\n%%EOF")
             return types.SimpleNamespace(returncode=0)
